@@ -25,6 +25,7 @@ type Target struct {
 type State struct {
 	CloudFingerprint  string
 	PublicFingerprint string
+	PublicTLSInvalid  bool
 }
 
 func (s State) cloudMatches(source string) bool {
@@ -32,7 +33,7 @@ func (s State) cloudMatches(source string) bool {
 }
 
 func (s State) matches(source string) bool {
-	return s.cloudMatches(source) && cert.EqualFingerprint(s.PublicFingerprint, source)
+	return s.cloudMatches(source) && !s.PublicTLSInvalid && cert.EqualFingerprint(s.PublicFingerprint, source)
 }
 
 // Backend is a product-specific adapter. Deploy receives a validated
@@ -257,7 +258,7 @@ func (s Service) waitForMatch(ctx context.Context, options Options, backend Back
 			if lastErr != nil {
 				return lastErr
 			}
-			return fmt.Errorf("fingerprints did not converge before %s (cloud=%s public=%s)", deadline.UTC().Format(time.RFC3339), cert.ShortFingerprint(state.CloudFingerprint), cert.ShortFingerprint(state.PublicFingerprint))
+			return fmt.Errorf("fingerprints did not converge before %s (cloud=%s public=%s invalid=%t)", deadline.UTC().Format(time.RFC3339), cert.ShortFingerprint(state.CloudFingerprint), cert.ShortFingerprint(state.PublicFingerprint), state.PublicTLSInvalid)
 		}
 		if err := options.Sleep(ctx, options.PollInterval); err != nil {
 			return err

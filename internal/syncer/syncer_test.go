@@ -211,3 +211,91 @@ func TestSyncUploadOnlyFailsForBackendWithoutUpload(t *testing.T) {
 		t.Fatalf("Deploy() calls = %d, want 0", backend.deployCalls)
 	}
 }
+
+func TestSyncRejectsInvalidPublicTLSInDryRunAndVerify(t *testing.T) {
+	t.Run("dry run waits instead of matching", func(t *testing.T) {
+		backend := newFakeBackend(map[string][]State{
+			"one.example.com": {{CloudFingerprint: "source", PublicFingerprint: "source", PublicTLSInvalid: true}},
+		})
+		service := Service{
+			Backends: map[string]Backend{"cdn": backend},
+			Options:  Options{DryRun: true},
+		}
+
+		result, err := service.Sync(t.Context(), testCertificate(), []Target{{Domain: "one.example.com", Type: "cdn"}})
+		if err != nil {
+			t.Fatalf("Sync() error = %v", err)
+		}
+		if got := result.Targets["one.example.com"]; got != "would-wait" {
+			t.Fatalf("result = %q, want would-wait", got)
+		}
+	})
+
+	t.Run("waitForMatch rejects PublicTLSInvalid until cleared", func(t *testing.T) {
+		backend := newFakeBackend(map[string][]State{
+			"one.example.com": {
+				{CloudFingerprint: "old", PublicFingerprint: "old", PublicTLSInvalid: true},
+				{CloudFingerprint: "source", PublicFingerprint: "source", PublicTLSInvalid: true},
+				{CloudFingerprint: "source", PublicFingerprint: "source", PublicTLSInvalid: false},
+			},
+		})
+		now := time.Unix(1000, 0)
+		sleeps := 0
+		service := Service{
+			Backends: map[string]Backend{"cdn": backend},
+			Options: Options{
+				PollInterval: time.Second,
+				PollTimeout:  5 * time.Second,
+				Now:          func() time.Time { return now },
+				Sleep: func(_ context.Context, d time.Duration) error {
+					sleeps++
+					now = now.Add(d)
+					return nil
+				},
+			},
+		}
+
+		result, err := service.Sync(t.Context(), testCertificate(), []Target{{Domain: "one.example.com", Type: "cdn"}})
+		if err != nil {
+			t.Fatalf("Sync() error = %v", err)
+		}
+		if backend.deployCalls != 1 {
+			t.Fatalf("Deploy() calls = %d, want 1", backend.deployCalls)
+		}
+		if sleeps != 1 {
+			t.Fatalf("Sleep calls = %d, want 1 (rejected PublicTLSInvalid=true once)", sleeps)
+		}
+		if got := result.Targets["one.example.com"]; got != "synced" {
+			t.Fatalf("result = %q, want synced", got)
+		}
+	})
+
+	t.Run("waitForMatch fails if PublicTLSInvalid stays true past deadline", func(t *testing.T) {
+		backend := newFakeBackend(map[string][]State{
+			"one.example.com": {
+				{CloudFingerprint: "source", PublicFingerprint: "source", PublicTLSInvalid: true},
+			},
+		})
+		now := time.Unix(1000, 0)
+		service := Service{
+			Backends: map[string]Backend{"cdn": backend},
+			Options: Options{
+				PollInterval: time.Second,
+				PollTimeout:  time.Second,
+				Now:          func() time.Time { return now },
+				Sleep: func(_ context.Context, d time.Duration) error {
+					now = now.Add(d)
+					return nil
+				},
+			},
+		}
+
+		result, err := service.Sync(t.Context(), testCertificate(), []Target{{Domain: "one.example.com", Type: "cdn"}})
+		if err == nil {
+			t.Fatal("Sync() error = nil, want timeout error when PublicTLSInvalid remains true")
+		}
+		if got := result.Targets["one.example.com"]; got != "failed" {
+			t.Fatalf("result = %q, want failed", got)
+		}
+	})
+}

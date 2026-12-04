@@ -17,7 +17,7 @@ import (
 type DCDNBackend struct {
 	client            *dcdn.DCDN
 	certificateCenter *CertCenterClient
-	publicFingerprint func(context.Context, string) (string, error)
+	inspectTLS        func(context.Context, string) (string, bool, error)
 }
 
 func NewDCDNBackend(accessKey, secretKey string, certificateCenter *CertCenterClient) (*DCDNBackend, error) {
@@ -31,7 +31,7 @@ func NewDCDNBackend(accessKey, secretKey string, certificateCenter *CertCenterCl
 	return &DCDNBackend{
 		client:            dcdn.New(sess),
 		certificateCenter: certificateCenter,
-		publicFingerprint: publicTLSFingerprint,
+		inspectTLS:        inspectPublicTLS,
 	}, nil
 }
 
@@ -69,11 +69,12 @@ func (b *DCDNBackend) Inspect(ctx context.Context, target syncer.Target) (syncer
 		}
 	}
 
-	publicFingerprint, err := b.publicFingerprint(ctx, target.Domain)
+	publicFingerprint, publicTLSInvalid, err := b.inspectTLS(ctx, target.Domain)
 	if err != nil {
 		return syncer.State{}, err
 	}
 	state.PublicFingerprint = publicFingerprint
+	state.PublicTLSInvalid = publicTLSInvalid
 	return state, nil
 }
 

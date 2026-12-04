@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -53,31 +55,85 @@ func stringPointers(values []string) []*string {
 // a normal, verified TLS connection. A failed public verification is surfaced
 // as an error instead of being bypassed with InsecureSkipVerify.
 func publicTLSFingerprint(ctx context.Context, domain string) (string, error) {
+	return publicTLSFingerprintAt(ctx, domain, net.JoinHostPort(domain, "443"), false)
+}
+
+// inspectPublicTLS retrieves the edge leaf SHA-256 fingerprint via strict TLS
+// verification first. If verification fails due to an x509/TLS certificate
+// error (such as an expired or mismatched-SAN edge certificate), it redials
+// with InsecureSkipVerify solely to observe the currently served fingerprint
+// and marks invalid=true so reconciliation triggers deployment and post-deploy
+// verification still enforces strict TLS. Non-certificate network errors
+// (DNS/TCP/timeout) remain hard errors.
+func inspectPublicTLS(ctx context.Context, domain string) (string, bool, error) {
+	return inspectPublicTLSAt(ctx, domain, net.JoinHostPort(domain, "443"))
+}
+
+func inspectPublicTLSAt(ctx context.Context, domain, address string) (string, bool, error) {
+	fingerprint, err := publicTLSFingerprintAt(ctx, domain, address, false)
+	if err == nil {
+		return fingerprint, false, nil
+	}
+	if !isTLSVerifyError(err) {
+		return "", false, err
+	}
+
+	fingerprint, redialErr := publicTLSFingerprintAt(ctx, domain, address, true)
+	if redialErr != nil {
+		return "", false, redialErr
+	}
+	return fingerprint, true, nil
+}
+
+func publicTLSFingerprintAt(ctx context.Context, serverName, address string, insecureSkipVerify bool) (string, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 10 * time.Second},
 		Config: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			ServerName: domain,
+			MinVersion:         tls.VersionTLS12,
+			ServerName:         serverName,
+			InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // Used only by inspectPublicTLS after strict verification fails with an x509/TLS verify error.
 		},
 	}
 
-	connection, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(domain, "443"))
+	connection, err := dialer.DialContext(dialCtx, "tcp", address)
 	if err != nil {
-		return "", fmt.Errorf("verify public TLS for %s: %w", domain, err)
+		return "", fmt.Errorf("verify public TLS for %s: %w", serverName, err)
 	}
 	defer connection.Close()
 
 	tlsConnection, ok := connection.(*tls.Conn)
 	if !ok {
-		return "", fmt.Errorf("verify public TLS for %s: unexpected connection type", domain)
+		return "", fmt.Errorf("verify public TLS for %s: unexpected connection type", serverName)
 	}
 	state := tlsConnection.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
-		return "", fmt.Errorf("verify public TLS for %s: server presented no certificate", domain)
+		return "", fmt.Errorf("verify public TLS for %s: server presented no certificate", serverName)
 	}
 
 	fingerprint := sha256.Sum256(state.PeerCertificates[0].Raw)
 	return hex.EncodeToString(fingerprint[:]), nil
+}
+
+func isTLSVerifyError(err error) bool {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.SystemRootsError](err); ok {
+		return true
+	}
+	return false
 }
 
 func normalizedEquals(left, right string) bool {

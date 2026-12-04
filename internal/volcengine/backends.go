@@ -21,7 +21,7 @@ func NewBackends(accessKey, secretKey string) (map[string]syncer.Backend, error)
 	if err != nil {
 		return nil, fmt.Errorf("initialize MCDN client: %w", err)
 	}
-	cdnBackend, err := NewCDNBackend(accessKey, secretKey)
+	cdnBackend, err := NewCDNBackend(accessKey, secretKey, certificateCenter)
 	if err != nil {
 		return nil, fmt.Errorf("initialize CDN client: %w", err)
 	}

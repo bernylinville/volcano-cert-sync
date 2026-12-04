@@ -11,19 +11,26 @@ import (
 	ve "github.com/volcengine/volcengine-go-sdk/volcengine"
 )
 
-// CDNBackend retains explicit support for standard CDN. Production targets use
-// DCDN and MCDN today, but a bare legacy target remains safe and observable.
+// CDNBackend reconciles a Certificate Center certificate to standard CDN domains.
 type CDNBackend struct {
 	client            *cdn.CDN
-	publicFingerprint func(context.Context, string) (string, error)
+	certificateCenter *CertCenterClient
+	inspectTLS        func(context.Context, string) (string, bool, error)
 }
 
-func NewCDNBackend(accessKey, secretKey string) (*CDNBackend, error) {
+func NewCDNBackend(accessKey, secretKey string, certificateCenter *CertCenterClient) (*CDNBackend, error) {
+	if certificateCenter == nil {
+		return nil, fmt.Errorf("certificate center client is required for CDN")
+	}
 	sess, err := newSession(accessKey, secretKey)
 	if err != nil {
 		return nil, err
 	}
-	return &CDNBackend{client: cdn.New(sess), publicFingerprint: publicTLSFingerprint}, nil
+	return &CDNBackend{
+		client:            cdn.New(sess),
+		certificateCenter: certificateCenter,
+		inspectTLS:        inspectPublicTLS,
+	}, nil
 }
 
 func (b *CDNBackend) Preflight(ctx context.Context, targets []syncer.Target) error {
@@ -73,7 +80,7 @@ func (b *CDNBackend) Inspect(ctx context.Context, target syncer.Target) (syncer.
 
 	state := syncer.State{}
 	for _, certificate := range output.CertInfo {
-		if certificate == nil || !normalizedEquals(stringValue(certificate.ConfiguredDomain), target.Domain) {
+		if !cdnCertMatchesDomain(certificate, target.Domain) {
 			continue
 		}
 		if certificate.CertFingerprint != nil {
@@ -81,42 +88,45 @@ func (b *CDNBackend) Inspect(ctx context.Context, target syncer.Target) (syncer.
 		}
 		break
 	}
-	publicFingerprint, err := b.publicFingerprint(ctx, target.Domain)
+	publicFingerprint, publicTLSInvalid, err := b.inspectTLS(ctx, target.Domain)
 	if err != nil {
 		return syncer.State{}, err
 	}
 	state.PublicFingerprint = publicFingerprint
+	state.PublicTLSInvalid = publicTLSInvalid
 	return state, nil
+}
+
+func cdnCertMatchesDomain(certificate *cdn.CertInfoForListCdnCertInfoOutput, targetDomain string) bool {
+	if certificate == nil {
+		return false
+	}
+	for item := range strings.SplitSeq(stringValue(certificate.ConfiguredDomain), ",") {
+		if normalizedEquals(item, targetDomain) {
+			return true
+		}
+	}
+	for _, detail := range certificate.ConfiguredDomainDetail {
+		if detail != nil && normalizedEquals(stringValue(detail.Domain), targetDomain) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *CDNBackend) Deploy(ctx context.Context, certificate *cert.TLSCert, targets []syncer.Target) error {
 	if len(targets) == 0 {
 		return nil
 	}
+	instanceID, err := b.certificateCenter.ImportCertificate(ctx, certificate)
+	if err != nil {
+		return err
+	}
 	domains := make([]string, 0, len(targets))
 	for _, target := range targets {
 		domains = append(domains, target.Domain)
 	}
-	return deployCertViaCDN(ctx, b.client, certificate, domains)
-}
-
-// deployCertViaCDN uploads the certificate to CDN hosting and binds it to the
-// given domains in one batch request. Used by the standard-CDN backend.
-func deployCertViaCDN(ctx context.Context, client *cdn.CDN, certificate *cert.TLSCert, domains []string) error {
-	output, err := client.AddCertificateWithContext(ctx, &cdn.AddCertificateInput{
-		Certificate: ve.String(string(certificate.Certificate)),
-		PrivateKey:  ve.String(string(certificate.PrivateKey)),
-		Desc:        ve.String("cert-sync-" + certificate.ShortFingerprint()),
-		Source:      ve.String("cdn_cert_hosting"),
-	})
-	if err != nil {
-		return fmt.Errorf("CDN AddCertificate: %w", err)
-	}
-	certID := stringValue(output.CertId)
-	if certID == "" {
-		return fmt.Errorf("CDN AddCertificate returned no certificate ID")
-	}
-	return deployCertViaCDNCenter(ctx, client, certID, domains)
+	return deployCertViaCDNCenter(ctx, b.client, instanceID, domains)
 }
 
 // deployCertViaCDNCenter binds an existing certificate (CDN hosting or
